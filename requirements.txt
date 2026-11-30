@@ -1,8 +1,6 @@
-streamlit
-langgraph
-langchain-google-genai
-langchain-core
-supabase
-python-dotenv
-openai
-psycopg2-binary
+streamlit>=1.40,<2
+python-dotenv>=1.0,<2
+langgraph>=1.2,<2
+langchain-core>=1.0,<2
+langchain-google-genai>=4.0,<5
+supabase>=2.0,<3
