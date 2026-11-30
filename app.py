@@ -1,7 +1,8 @@
 import streamlit as st
 from langgraph.graph import StateGraph, START, END
-from typing import Dict, Any, TypedDict
-from langchain_google_genai import ChatGoogleGenerativeAI
+from typing import Dict, Any, Optional, TypedDict
+from langchain_openai import ChatOpenAI
+from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import PromptTemplate
 from supabase import create_client, Client
 import os
@@ -9,7 +10,85 @@ import re
 from dotenv import load_dotenv
 load_dotenv()
 
-# --- Your Backend Logic (Unchanged) ---
+OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
+DEFAULT_LLM_MODEL = "baidu/ernie-5.5-flash-preview:free"
+MAX_SQL_ATTEMPTS = 3
+SQL_FAILURE_MESSAGE = (
+    "Sorry, I couldn't build a working database query for that question after "
+    f"{MAX_SQL_ATTEMPTS} attempts. Please try rephrasing it, for example by naming "
+    "the state, district, crop or year explicitly."
+)
+
+
+def get_secret(name):
+    """Read a setting from Streamlit secrets, falling back to environment variables / .env."""
+    try:
+        value = st.secrets.get(name)
+    except Exception:  # st.secrets raises when no secrets.toml exists
+        value = None
+    return value or os.getenv(name)
+
+
+LLM_MODEL = get_secret("OPENROUTER_MODEL") or DEFAULT_LLM_MODEL
+OPENROUTER_API_KEY = get_secret("OPENROUTER_API_KEY")  # may be replaced by the sidebar input below
+
+
+def get_llm():
+    return ChatOpenAI(model=LLM_MODEL, api_key=OPENROUTER_API_KEY, base_url=OPENROUTER_BASE_URL, temperature=0.2)
+
+
+def get_supabase() -> Client:
+    return create_client(get_secret("SUPABASE_PROJECT_URL"), get_secret("SUPABASE_API_KEY"))
+
+
+def strip_think(text: str) -> str:
+    """Remove <think>...</think> reasoning a reasoning model may put in its reply."""
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL | re.IGNORECASE)
+    return text.split("</think>")[-1].strip()
+
+
+def extract_sql(text: str) -> str:
+    """Pull the SQL statement out of an LLM reply (drops think text, ``` fences and leading prose)."""
+    text = strip_think(text)
+    fenced = re.findall(r"```(?:sql|postgresql|postgres)?\s*(.*?)```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        text = fenced[-1]
+    start = re.search(r"^\s*(with|select)\b", text, flags=re.IGNORECASE | re.MULTILINE)
+    if start:
+        text = text[start.start():]
+    return text.strip().rstrip(";").strip()
+
+
+FORBIDDEN_SQL = re.compile(
+    r"\b(insert|update|delete|merge|drop|alter|create|truncate|grant|revoke|copy|call|do|execute|"
+    r"prepare|into|vacuum|lock|set|reset|refresh|comment|listen|notify)\b",
+    re.IGNORECASE,
+)
+
+
+def validate_sql(sql: str) -> Optional[str]:
+    """Return an error message unless `sql` is a single read-only SELECT/WITH statement."""
+    body = re.sub(r"'(?:[^']|'')*'", "''", sql)       # ignore string literal contents
+    body = re.sub(r'"(?:[^"]|"")*"', '""', body)       # ignore quoted identifiers
+    body = re.sub(r"--[^\n]*|/\*.*?\*/", " ", body, flags=re.DOTALL)  # ignore comments
+    body = body.strip().rstrip(";").strip()
+    if not re.match(r"(select|with)\b", body, flags=re.IGNORECASE):
+        return "Only a single SELECT (or WITH ... SELECT) statement is allowed."
+    if ";" in body:
+        return "Only a single SQL statement is allowed (found ';')."
+    forbidden = FORBIDDEN_SQL.search(body)
+    if forbidden:
+        return f"Only read-only queries are allowed (found '{forbidden.group(1).upper()}')."
+    return None
+
+
+def sql_ilike_contains(value: str) -> str:
+    """Quote `value` as a SQL string literal '%value%' for ILIKE, escaping quotes and LIKE wildcards."""
+    escaped = value.replace("\x00", "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return "'%" + escaped.replace("'", "''") + "%'"
+
+
+# --- Backend Logic ---
 
 class SamarthGraphState(TypedDict):
     user_query: str
@@ -23,9 +102,9 @@ class SamarthGraphState(TypedDict):
 def process_user_query(state: SamarthGraphState) -> Dict[str, Any]:
     """
     Analyzes the user query, fetches exact values from the DB,
-    and generates an aggregated SQL query using gemini-2.5-flash.
+    and generates an aggregated SQL query using the OpenRouter LLM.
     """
-    print("Node 1 : PRE-PROCESSING AND GENERATING SQL (using Gemini 2.5 Flash)")
+    print(f"Node 1 : PRE-PROCESSING AND GENERATING SQL (using {LLM_MODEL})")
 
     current_retries = state.get("retries", 0)
     user_query = state['user_query']
@@ -36,18 +115,22 @@ def process_user_query(state: SamarthGraphState) -> Dict[str, Any]:
     if entities_to_check:
         print(f"--- Found potential entities to check: {entities_to_check} ---")
         try:
-            url = st.secrets["SUPABASE_PROJECT_URL"]
-            key = st.secrets["SUPABASE_API_KEY"]
-            supabase: Client = create_client(url, key)
+            supabase: Client = get_supabase()
             for entity in entities_to_check:
-                query = f"SELECT DISTINCT state, district, crop, season FROM master_data_view WHERE state ILIKE '%{entity}%' OR district ILIKE '%{entity}%' OR crop ILIKE '%{entity}%' OR season ILIKE '%{entity}%' LIMIT 3"
+                # The entity comes from user text: pass it only as an escaped string literal.
+                pattern = sql_ilike_contains(entity)
+                query = (
+                    "SELECT DISTINCT state, district, crop, season FROM master_data_view WHERE "
+                    + " OR ".join(f"{column} ILIKE {pattern}" for column in ("state", "district", "crop", "season"))
+                    + " LIMIT 3"
+                )
                 response = supabase.rpc('execute_sql', {'query': query}).execute()
                 if response.data:
                     value_hints.append(f"Hint: For the term '{entity}', the database contains these related values: {response.data}")
         except Exception as e:
             print(f"--- Value lookup failed: {e} ---")
 
-    llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=st.secrets["GOOGLE_API_KEY"], temperature=0.2)
+    llm = get_llm()
     
     prompt_string = """You are a world-class SQL generation expert. Your task is to convert the user's query into a precise and correct SQL query for a PostgreSQL database.
 
@@ -103,7 +186,7 @@ source_table,TEXT,"The original table name the data was imported from."
         template=prompt_string
     )
     
-    chain = prompt | llm
+    chain = prompt | llm | StrOutputParser()
     
     response = chain.invoke({
         "user_query": user_query,
@@ -112,7 +195,7 @@ source_table,TEXT,"The original table name the data was imported from."
         "sql_query": state.get('sql_query', 'N/A')
     })
     
-    sql_query = response.content.strip()
+    sql_query = extract_sql(response)
 
     return {"sql_query": sql_query, "retries": current_retries + 1}
 
@@ -123,10 +206,13 @@ def execute_sql_via_api(state: SamarthGraphState) -> dict:
     if not sql_query:
         return {"error": "No SQL query found in state."}
 
+    rejection = validate_sql(sql_query)
+    if rejection:
+        print(f"---REJECTED SQL: {rejection}---")
+        return {"db_result": None, "error": f"Rejected generated SQL: {rejection}"}
+
     try:
-        url = st.secrets["SUPABASE_PROJECT_URL"]
-        key = st.secrets["SUPABASE_API_KEY"]
-        supabase: Client = create_client(url, key)
+        supabase: Client = get_supabase()
 
         response = supabase.rpc('execute_sql', {'query': sql_query}).execute()
         data = response.data
@@ -140,7 +226,7 @@ def execute_sql_via_api(state: SamarthGraphState) -> dict:
         return {"db_result": None, "error": error_message}
 
 # def verify_db_result(state: SamarthGraphState) -> Dict[str, str]:
-#     llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=os.getenv("GOOGLE_API_KEY"), temperature=0.2)
+#     llm = get_llm()
 #     print("Node 3: VERIFYING DATABASE RESULT")
 #     prompt_string = """You are an expert data analyst and SQL query expert, your task is to verify if the database result is relevant to the user query.
 #     Databse Result: {db_result}
@@ -164,7 +250,7 @@ def execute_sql_via_api(state: SamarthGraphState) -> dict:
 #     return {"verification": verification}
 
 def generate_summary(state: SamarthGraphState) -> Dict[str, str]:
-    llm = ChatGoogleGenerativeAI(model="gemini-2.5-flash", google_api_key=st.secrets["GOOGLE_API_KEY"], temperature=0.2)
+    llm = get_llm()
     print("Node 4 : GENERATING NATURAL LANGUAGE SUMMARY")
     prompt_string = """You are an expert data analyst and SQL query expert, your task is to generate a natural language summary from the database result.
     Databse Result: {db_result}
@@ -180,14 +266,22 @@ def generate_summary(state: SamarthGraphState) -> Dict[str, str]:
         template=prompt_string
     )
 
-    chain = prompt | llm
+    chain = prompt | llm | StrOutputParser()
     
     response = chain.invoke({"db_result": state['db_result'], "user_query": state['user_query']})
-    summary = response.content.strip()
+    summary = strip_think(response)
     return {"summary": summary}
+
+
+def report_sql_failure(state: SamarthGraphState) -> Dict[str, str]:
+    print(f"---GIVING UP after {state.get('retries', 0)} failed SQL attempts: {state.get('error')}---")
+    return {"summary": SQL_FAILURE_MESSAGE}
 
 def decide_after_sql_execution(state: SamarthGraphState) -> str:
     if state.get("error"):
+        if state.get("retries", 0) >= MAX_SQL_ATTEMPTS:
+            print("---DECISION: SQL Error detected and retry limit reached. Giving up.---")
+            return "give_up"
         print("---DECISION: SQL Error detected. Revisiting query generation.---")
         return "revisit"
     else:
@@ -206,6 +300,7 @@ workflow = StateGraph(SamarthGraphState)
 workflow.add_node("process_user_query", process_user_query)
 workflow.add_node("execute_sql_via_api", execute_sql_via_api)
 workflow.add_node("generate_summary", generate_summary)
+workflow.add_node("report_sql_failure", report_sql_failure)
 
 workflow.add_edge(START, "process_user_query")
 workflow.add_edge("process_user_query", "execute_sql_via_api")
@@ -215,16 +310,31 @@ workflow.add_conditional_edges(
     decide_after_sql_execution, 
     {
         "revisit": "process_user_query",
-        "proceed": "generate_summary" 
+        "proceed": "generate_summary",
+        "give_up": "report_sql_failure",
     }
 )
 workflow.add_edge("generate_summary", END)
+workflow.add_edge("report_sql_failure", END)
 
 app = workflow.compile()
 
 # --- Streamlit UI Logic ---
 
 st.title("Samarth Q&A on Agriculture using Intelligent AI System" )
+
+if OPENROUTER_API_KEY:
+    st.sidebar.success("OpenRouter API key loaded from secrets.")
+else:
+    OPENROUTER_API_KEY = st.sidebar.text_input("OpenRouter API Key", type="password")
+
+missing_secrets = [name for name in ("SUPABASE_PROJECT_URL", "SUPABASE_API_KEY") if not get_secret(name)]
+if missing_secrets:
+    st.error(f"Missing secrets: {', '.join(missing_secrets)}. Add them to .streamlit/secrets.toml (or the app's Secrets settings).")
+    st.stop()
+if not OPENROUTER_API_KEY:
+    st.info("Please enter your OpenRouter API Key in the sidebar to begin.")
+    st.stop()
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -246,7 +356,8 @@ if prompt := st.chat_input("Ask a question about India's agricultural data..."):
                 "db_result": None,
                 "summary": "",
                 "error": "",
-                "verification": ""
+                "verification": "",
+                "retries": 0,
             }
             final_state = app.invoke(initial_state)
             response = final_state.get("summary", "Sorry, I encountered an error and could not find an answer.")

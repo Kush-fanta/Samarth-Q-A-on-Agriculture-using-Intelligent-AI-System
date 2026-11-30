@@ -10,7 +10,7 @@ This system is built to serve policymakers, researchers, and analysts by transfo
 - [Tech Stack](#tech-stack)
 - [Local Setup and Installation](#local-setup-and-installation)
   - [1. Clone the Repository](#1-clone-the-repository)
-  - [2. Create your Environment File](#2-create-your-environment-file)
+  - [2. Configure Secrets](#2-configure-secrets)
   - [3. Install Dependencies](#3-install-dependencies)
 - [How to Run](#how-to-run)
 - [Deployment](#deployment)
@@ -25,13 +25,15 @@ The system is built as a self-correcting agentic workflow using **LangGraph**. T
 2.  **Node 1: Pre-Processing & SQL Generation:**
     * The user's query is analyzed to extract key entities (e.g., "Rice", "West Bengal", "2012").
     * A quick lookup is performed on the database to find the *exact* spelling of these entities (e.g., "West Bengal" -> "WEST BENGAL").
-    * These hints, along with the query, schema, and any past errors, are fed into an LLM (like `gemini-2.5-flash` or `mistralai/codestral`) to generate a robust SQL query.
+    * These hints, along with the query, schema, and any past errors, are fed into an LLM (`baidu/ernie-5.5-flash-preview:free` via OpenRouter by default) to generate a robust SQL query. The SQL is extracted from the reply (stripping any reasoning text or ``` fences).
+    * User-supplied terms used in the lookup are passed only as escaped SQL string literals.
 3.  **Node 2: SQL Execution:**
     * The generated SQL query is securely sent to a Supabase PostgreSQL database.
+    * Before execution, the app rejects anything that is not a single read-only `SELECT` / `WITH` statement.
     * Instead of allowing direct query execution, the agent calls a specific, safe PostgreSQL function (`execute_sql`) that runs the query and returns the data as a JSON object.
 4.  **Error Handling Loop:**
     * If the SQL execution fails, the database error is caught and fed back to Node 1. The agent is then prompted to "fix its mistake," creating a self-correction loop.
-    * A retry limit is in place to prevent infinite loops and API quota exhaustion.
+    * A retry limit is in place to prevent infinite loops and API quota exhaustion: after 3 failed SQL attempts the agent stops and shows a friendly error asking you to rephrase.
 5.  **Node 3: Summary Generation:**
     * The JSON data from the database is passed to a final LLM call.
     * The LLM synthesizes this raw data into a natural, human-readable summary that directly answers the user's original question.
@@ -55,9 +57,9 @@ This entire process is managed as a state machine within LangGraph, tracking the
 
 * **Frontend:** Streamlit
 * **Backend & Agent:** LangGraph
-* **LLMs:** Google Gemini (`gemini-2.5-flash`)
+* **LLM:** `baidu/ernie-5.5-flash-preview:free` via [OpenRouter](https://openrouter.ai) (OpenAI-compatible API through `langchain-openai`); override with `OPENROUTER_MODEL`
 * **Database:** Supabase (PostgreSQL)
-* **Core Libraries:** `langchain`, `supabase-py`, `openai` (for OpenRouter), `psycopg2`, `langgraph`
+* **Core Libraries:** `langgraph`, `langchain-core`, `langchain-openai`, `supabase-py`, `python-dotenv`
 
 ---
 
@@ -65,23 +67,25 @@ This entire process is managed as a state machine within LangGraph, tracking the
 
 ### 1. Clone the Repository
 ```bash
-git clone https://github.com/Kush-fanta/Samarth-Q-A-on-Agriculture-using-Intelligent-AI-System/tree/main
+git clone https://github.com/Kush-fanta/Samarth-Q-A-on-Agriculture-using-Intelligent-AI-System.git
 cd Samarth-Q-A-on-Agriculture-using-Intelligent-AI-System
 ```
 
-### 2. Create your Environment File
-Create a file named `.env` in the root of the project and add your API keys.
+### 2. Configure Secrets
+The app reads these keys, first from Streamlit secrets and then from environment variables (a local `.env` file is loaded too):
 
-```.env
-# .env file
-GOOGLE_API_KEY="your-google-api-key"
-OPENROUTER_API_KEY="sk-or-your-openrouter-key"
-SUPABASE_PROJECT_URL="[https://your-project-id.supabase.co](https://your-project-id.supabase.co)"
-SUPABASE_API_KEY="your-supabase-anon-key"
-```
+| Key | Required | Purpose |
+| --- | --- | --- |
+| `OPENROUTER_API_KEY` | Yes (or enter it in the sidebar) | OpenRouter API key |
+| `SUPABASE_PROJECT_URL` | Yes | Supabase project URL, e.g. `https://your-project-id.supabase.co` |
+| `SUPABASE_API_KEY` | Yes | Supabase API key used to call the `execute_sql` function |
+| `OPENROUTER_MODEL` | No | OpenRouter model ID; defaults to `baidu/ernie-5.5-flash-preview:free` |
+
+* **Locally:** copy `.streamlit/secrets.toml.example` to `.streamlit/secrets.toml` and fill in your values (or copy `.env.example` to `.env`). Both files are git-ignored.
+* **Streamlit Community Cloud:** open your app's **App settings → Secrets** and paste the same `KEY = "value"` lines.
 
 ### 3. Install Dependencies
-Create a virtual environment and install the required packages.
+Requires Python 3.11+. Create a virtual environment and install the required packages.
 ```bash
 python -m venv myenv
 source myenv/bin/activate  # On Windows, use `myenv\Scripts\activate`
