@@ -7,6 +7,7 @@ from langchain_core.prompts import PromptTemplate
 from supabase import create_client, Client
 import os
 import re
+import traceback
 from dotenv import load_dotenv
 load_dotenv()
 
@@ -27,6 +28,42 @@ def get_secret(name):
     except Exception:  # st.secrets raises when no secrets.toml exists
         value = None
     return value or os.getenv(name)
+
+
+def describe_api_error(exc: Exception, _depth: int = 0) -> str | None:
+    """Plain-language message for common OpenRouter/API failures, or None if it's something else.
+
+    Also checks the wrapped cause (__cause__ / __context__), since LangGraph or the agent may
+    re-raise the original API error inside another exception.
+    """
+    status = getattr(exc, "status_code", None) or getattr(getattr(exc, "response", None), "status_code", None)
+    name = " ".join(cls.__name__ for cls in type(exc).__mro__)  # class name plus base classes
+    if status == 429 or "RateLimit" in name:
+        return ("The AI service is busy right now: the shared free quota has been used up. "
+                "Please try again in a few minutes, or paste your own OpenRouter API key in the sidebar.")
+    if status in (401, 403) or "Authentication" in name or "PermissionDenied" in name:
+        return "The OpenRouter API key was rejected. Check the key in the sidebar or the app's secrets."
+    if status == 402 or "InsufficientCredits" in name:
+        return "The OpenRouter account is out of credits for this model. Try again later or use your own key."
+    if status in (502, 503) or "APIConnection" in name or "APITimeout" in name or "InternalServer" in name:
+        return "The AI service didn't respond. Please try again in a moment."
+    inner = exc.__cause__ or exc.__context__
+    if _depth < 2 and inner is not None and inner is not exc:
+        return describe_api_error(inner, _depth + 1)
+    return None
+
+
+def show_api_error(exc: Exception) -> None:
+    """Show a failed AI request in the page instead of Streamlit's uncaught-exception box."""
+    message = describe_api_error(exc)
+    if message:
+        print(f"AI request failed: {exc!r}")
+        st.warning(message)
+    else:
+        traceback.print_exception(exc)
+        st.error("Sorry, something went wrong while answering. Please try again.")
+        with st.expander("Technical details"):
+            st.code("".join(traceback.format_exception(exc)), language=None)
 
 
 LLM_MODEL = get_secret("OPENROUTER_MODEL") or DEFAULT_LLM_MODEL
@@ -357,19 +394,25 @@ if prompt := st.chat_input("Ask a question about India's agricultural data..."):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        with st.spinner("Thinking..."):
-            initial_state = {
-                "user_query": prompt,
-                "sql_query": "",
-                "db_result": None,
-                "summary": "",
-                "error": "",
-                "verification": "",
-                "retries": 0,
-            }
-            final_state = app.invoke(initial_state)
+        # LLM errors are not caught inside the graph, so a rate limit stops it at once
+        # instead of going through the SQL self-correction retries.
+        try:
+            with st.spinner("Thinking..."):
+                initial_state = {
+                    "user_query": prompt,
+                    "sql_query": "",
+                    "db_result": None,
+                    "summary": "",
+                    "error": "",
+                    "verification": "",
+                    "retries": 0,
+                }
+                final_state = app.invoke(initial_state)
+        except Exception as e:
+            # Rate limit, bad key, outage...: show a message, keep the chat usable, save nothing to history
+            st.session_state.messages.pop()
+            show_api_error(e)
+        else:
             response = final_state.get("summary", "Sorry, I encountered an error and could not find an answer.")
             st.markdown(response)
-    
-
-    st.session_state.messages.append({"role": "assistant", "content": response})
+            st.session_state.messages.append({"role": "assistant", "content": response})
