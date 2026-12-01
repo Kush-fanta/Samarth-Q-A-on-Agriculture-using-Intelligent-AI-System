@@ -323,10 +323,18 @@ app = workflow.compile()
 
 st.title("Samarth Q&A on Agriculture using Intelligent AI System" )
 
-if OPENROUTER_API_KEY:
-    st.sidebar.success("OpenRouter API key loaded from secrets.")
-else:
-    OPENROUTER_API_KEY = st.sidebar.text_input("OpenRouter API Key", type="password")
+# The app's own key (secrets / env) is the default; a key typed in the sidebar overrides it.
+default_api_key = OPENROUTER_API_KEY
+user_api_key = st.sidebar.text_input(
+    "OpenRouter API Key (optional)" if default_api_key else "OpenRouter API Key",
+    type="password",
+    help="Optional: use your own key. Leave empty to use the app's built-in key." if default_api_key else None,
+).strip()
+OPENROUTER_API_KEY = user_api_key or default_api_key
+if user_api_key:
+    st.sidebar.caption("Using your OpenRouter API key.")
+elif default_api_key:
+    st.sidebar.caption("Using the app's built-in OpenRouter key.")
 
 missing_secrets = [name for name in ("SUPABASE_PROJECT_URL", "SUPABASE_API_KEY") if not get_secret(name)]
 if missing_secrets:
